@@ -47,7 +47,11 @@ class GalaxyBridgeImpl {
                         : "none",
                     logged_in: data.logged_in === true,
                 };
-                this.finishPendingProbeFromCache();
+                const pending = this.pendingProbe;
+                if (pending != null && this.hasUsableCache()) {
+                    window.clearTimeout(pending.timer);
+                    this.finishPendingProbe(pending.callbacks, this.probeFromCache());
+                }
             }
             return;
         }
@@ -124,25 +128,23 @@ class GalaxyBridgeImpl {
             message: "",
         };
     }
-    finishPendingProbeFromCache() {
-        if (this.pendingProbe == null || !this.hasUsableCache()) {
-            return;
-        }
-        const pending = this.pendingProbe;
+    finishPendingProbe(callbacks, result) {
         this.pendingProbe = null;
-        window.clearTimeout(pending.timer);
-        pending.resolve(this.probeFromCache());
+        let firstFailure;
+        for (const callback of callbacks) {
+            try {
+                this.invokeCallback(callback, result);
+            }
+            catch (error) {
+                firstFailure !== null && firstFailure !== void 0 ? firstFailure : (firstFailure = { error });
+            }
+        }
+        if (firstFailure) {
+            throw firstFailure.error;
+        }
     }
     invokeCallback(callback, value) {
         callback(JSON.stringify(value));
-    }
-    failProbe(callback) {
-        this.invokeCallback(callback, {
-            embedded: true,
-            logged_in: false,
-            api_version: 0,
-            message: "timeout",
-        });
     }
     probe(callback, timeoutMs = DEFAULT_PROBE_TIMEOUT_MS) {
         this.attachListener();
@@ -159,43 +161,30 @@ class GalaxyBridgeImpl {
             this.invokeCallback(callback, this.probeFromCache());
             return;
         }
-        this.runProbeAttempt(callback, timeoutMs, 1);
-    }
-    runProbeAttempt(callback, timeoutMs, attempt) {
-        if (this.hasUsableCache()) {
-            this.invokeCallback(callback, this.probeFromCache());
+        if (this.pendingProbe != null) {
+            this.pendingProbe.callbacks.push(callback);
             return;
         }
-        if (this.pendingProbe != null) {
-            window.clearTimeout(this.pendingProbe.timer);
-            this.pendingProbe = null;
-        }
-        const timer = window.setTimeout(() => {
-            this.pendingProbe = null;
-            if (this.hasUsableCache()) {
-                this.invokeCallback(callback, this.probeFromCache());
-                return;
-            }
+        this.runProbeAttempt([callback], timeoutMs, 1);
+    }
+    runProbeAttempt(callbacks, timeoutMs, attempt) {
+        const retryOrFail = () => {
             if (attempt < MAX_PROBE_ATTEMPTS) {
-                this.runProbeAttempt(callback, timeoutMs, attempt + 1);
+                this.runProbeAttempt(callbacks, timeoutMs, attempt + 1);
                 return;
             }
-            this.failProbe(callback);
-        }, Math.max(timeoutMs, 1));
-        this.pendingProbe = {
-            resolve: (result) => {
-                this.invokeCallback(callback, result);
-            },
-            timer,
+            this.finishPendingProbe(callbacks, {
+                embedded: true,
+                logged_in: false,
+                api_version: 0,
+                message: "timeout",
+            });
         };
+        const timer = window.setTimeout(retryOrFail, Math.max(timeoutMs, 1));
+        this.pendingProbe = { callbacks, timer };
         if (!this.postToGalaxy({ action: "info" })) {
-            this.pendingProbe = null;
             window.clearTimeout(timer);
-            if (attempt < MAX_PROBE_ATTEMPTS) {
-                this.runProbeAttempt(callback, timeoutMs, attempt + 1);
-                return;
-            }
-            this.failProbe(callback);
+            retryOrFail();
         }
     }
     save(payload, callback) {
